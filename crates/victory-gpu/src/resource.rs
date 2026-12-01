@@ -837,8 +837,18 @@ impl HostTexture {
         castable: Vec<u32>,
     ) -> Self {
         let bytes = crate::host::host().map_or(0, |h| {
-            // SAFETY: plain queries on a live resource.
-            unsafe { h.device.GetResourceAllocationInfo(0, &[texture.GetDesc()]) }.SizeInBytes
+            // SAFETY: a live resource.
+            let desc = unsafe { texture.GetDesc() };
+            host_allocation_info(&h.device, &desc, &castable).map_or_else(
+                || {
+                    // Only statistics and the eviction heuristic use this
+                    // estimate. Never use it to place a resource in a heap.
+                    // SAFETY: ResourceDesc has the same layout (checked size).
+                    let d = unsafe { std::ptr::from_ref(&desc).cast::<ResourceDesc>().read_unaligned() };
+                    footprint(&d).map_or(0, |f| f.size)
+                },
+                |info| info.SizeInBytes,
+            )
         });
         TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         TEXTURE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -1222,14 +1232,9 @@ fn shared_texture(
         && takes(t, &d)
     {
         SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(host) = crate::host::host() {
-            // The live texture's own description: `d` may ask for uses its
-            // format does not take on this host (unordered access on
-            // B5G5R5A1 on NVIDIA), which the query rejects by removing the
-            // device. SAFETY: plain queries on a live resource.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[t.texture.GetDesc()]) };
-            SAVED.fetch_add(info.SizeInBytes, std::sync::atomic::Ordering::Relaxed);
-        }
+        // The size was recorded when the resource was made, including its
+        // castable formats. Do not query the legacy API on a live alias.
+        SAVED.fetch_add(t.bytes, std::sync::atomic::Ordering::Relaxed);
         return live;
     }
     // Host textures are made on first use, in any order: the new one takes
@@ -1321,8 +1326,7 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
     let mut placement = None;
     if clear_value.is_none()
-        && crate::placement::fits(&host.device, &plain)
-        && let Some((heap, p)) = crate::placement::place(&host.device, &plain)
+        && let Some((heap, p)) = crate::placement::place(&host.device, &plain, &castable_formats)
     {
         let formats: Vec<DXGI_FORMAT> = castable_formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
         let made = match host.device.cast::<ID3D12Device10>() {
@@ -1392,6 +1396,13 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     }
     if texture.is_none() {
         castable_formats.clear();
+        // The legacy creation API cannot use a castable format list. In
+        // particular RGB9E5 + UAV is invalid even if R32_UINT was a valid
+        // castable format. Do not issue a known-invalid legacy call.
+        if d.flags & UNORDERED != 0 && !legacy_uav_possible(d.format) {
+            tracing::warn!(format = d.format, "no legal legacy UAV texture; castable creation required");
+            return None;
+        }
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         let made = unsafe {
@@ -1417,6 +1428,47 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     let mut t = HostTexture::new(texture, initial, castable_formats);
     t.placement = placement;
     Some(t)
+}
+
+/// Query the allocation using the same castable format list as creation.
+/// Legacy GetResourceAllocationInfo does not know the list, so an otherwise
+/// legal castable resource (e.g. RGB9E5 + R32_UINT UAV) can fail validation.
+/// No result means callers must not use a guessed size for heap placement.
+#[cfg(windows)]
+pub(crate) fn host_allocation_info(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    castable: &[u32],
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALLOCATION_INFO> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::core::Interface;
+    let info = if castable.is_empty() {
+        // SAFETY: a description for legacy creation, without a format list.
+        unsafe { device.GetResourceAllocationInfo(0, &[*desc]) }
+    } else {
+        let device = device.cast::<ID3D12Device12>().ok()?;
+        let desc1 = desc1_of(desc);
+        let formats: Vec<DXGI_FORMAT> = castable.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+        let count = u32::try_from(formats.len()).ok()?;
+        let formats_ptr = formats.as_ptr();
+        // SAFETY: one description, one format count and one pointer to a
+        // contiguous array of that many formats, all alive through the call.
+        unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&formats_ptr), None) }
+    };
+    (info.SizeInBytes != u64::MAX && info.SizeInBytes != 0 && info.Alignment.is_power_of_two()).then_some(info)
+}
+
+/// A legacy texture with UAV permission needs a UAV-capable typed format,
+/// or a typeless format with a UAV-capable member of its own family.
+#[cfg(windows)]
+fn legacy_uav_possible(format: u32) -> bool {
+    let typeless = family(format) == format && family(format.saturating_add(1)) == format && format < 115;
+    if typeless {
+        (format + 1..=115).take_while(|&f| family(f) == format).any(crate::descriptor::host::typed_store)
+    } else {
+        crate::descriptor::host::typed_store(format)
+    }
 }
 
 /// A plain description plus the sampler feedback region (none).
@@ -2410,6 +2462,47 @@ mod tests {
             assert_eq!(slot::<Release>(r, 0x10)(r), 0);
         }
         assert_eq!(slot::<Release>(h, 0x10)(h), 0);
+    }
+
+    /// RGB9E5 can be a shader-readable alias of an R32_UINT UAV on a
+    /// relaxed-format-casting device. Allocation statistics and sharing
+    /// must not issue a legacy query which omits the castable list.
+    #[cfg(windows)]
+    #[test]
+    fn castable_uav_texture_allocation_uses_format_list() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        let Ok(device) = host.device.cast::<ID3D12Device12>() else { return };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a plain feature query into the matching structure.
+        if unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32) }.is_err()
+            || !options.RelaxedFormatCastingSupported.as_bool()
+        {
+            return;
+        }
+        let d = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 67, 1) };
+        // SAFETY: ResourceDesc and D3D12_RESOURCE_DESC have the same layout.
+        let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+        let formats = [67, 42];
+        let info = host_allocation_info(&host.device, &plain, &formats).expect("RGB9E5 castable to R32_UINT");
+        assert!(info.SizeInBytes >= 64 * 64 * 4);
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let dxgi_formats = formats.map(|f| DXGI_FORMAT(f as i32));
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: matching description and format list, live output pointer.
+        unsafe {
+            device.CreateCommittedResource3(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc1_of(&plain),
+                D3D12_BARRIER_LAYOUT_COMMON, None, None::<&ID3D12ProtectedResourceSession>,
+                Some(&dxgi_formats), &mut resource,
+            )
+        }.expect("create castable UAV texture");
+        let texture = HostTexture::new(resource.unwrap(), 0, formats.to_vec());
+        assert_eq!(texture.bytes, info.SizeInBytes);
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// Host textures the GPU writes (render target, depth, unordered access)

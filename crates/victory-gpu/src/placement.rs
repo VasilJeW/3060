@@ -153,25 +153,23 @@ impl Heaps {
 
 /// Whether a texture of `desc` goes into a heap: no render-target, depth or
 /// unordered-access use, and at most a quarter of a heap.
-pub(crate) fn fits(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
+fn placement_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, castable: &[u32]) -> Option<D3D12_RESOURCE_ALLOCATION_INFO> {
     const USES: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
         | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Flags.0 & USES != 0 || desc.SampleDesc.Count > 1 {
-        return false;
+        return None;
     }
-    // SAFETY: a plain query.
-    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-    info.SizeInBytes != u64::MAX && info.SizeInBytes <= HEAP / 4 && info.Alignment <= ALIGN
+    let info = crate::resource::host_allocation_info(device, desc, castable)?;
+    (info.SizeInBytes <= HEAP / 4 && info.Alignment <= ALIGN).then_some(info)
 }
 
-/// Room for a texture of `desc` in a heap ([`fits`] first): the heap and
-/// the placement, which the texture gives back with [`free`].
-pub(crate) fn place(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Placement)> {
-    // SAFETY: a plain query.
-    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-    let size = info.SizeInBytes.next_multiple_of(ALIGN);
+/// Room for a texture of `desc` in a heap: use the actual allocation size
+/// with its castable formats, or fall back to committed creation.
+pub(crate) fn place(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, castable: &[u32]) -> Option<(ID3D12Heap, Placement)> {
+    let info = placement_info(device, desc, castable)?;
+    let size = info.SizeInBytes.checked_next_multiple_of(ALIGN)?;
     let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     let heaps = heaps.get_or_insert_with(Heaps::default);
     heaps.reap();
@@ -244,7 +242,7 @@ mod tests {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        assert!(fits(&host.device, &desc));
+        assert!(placement_info(&host.device, &desc, &[]).is_some());
         let mut heaps = Heaps::default();
         let (heap, a) = heaps.allocate(&host.device, ALIGN, ALIGN).unwrap();
         let mut texture: Option<ID3D12Resource> = None;

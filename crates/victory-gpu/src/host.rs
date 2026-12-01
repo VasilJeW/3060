@@ -235,7 +235,13 @@ fn create() -> windows::core::Result<Host> {
             })?;
         let cpu_view_size =
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        tracing::info!("host D3D12 device ready");
+        tracing::info!(
+            build = "3060Ti-v3",
+            debug_queue = messages.is_some(),
+            dred_requested = dred_on(),
+            allocation_info3 = device.cast::<ID3D12Device12>().is_ok(),
+            "host D3D12 device ready"
+        );
         // The console fuses its multiply-adds (`v_fma_f32`, `v_fmac_f32`,
         // `v_fma_mix*`); the lowering's DXIL `FMad` is fused only where the
         // host chooses (the RX 6700 XT does, WARP does not).
