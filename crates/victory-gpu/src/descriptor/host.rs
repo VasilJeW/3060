@@ -403,6 +403,11 @@ impl HostHeap {
         self.count
     }
 
+    /// Maximum contiguous run the transient allocator could ever provide.
+    pub(crate) fn dynamic_capacity(&self) -> u32 {
+        self.dynamic
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned).
     ///
@@ -846,6 +851,13 @@ impl HostHeap {
             self.keep(index, kept.flatten());
         }
         Some(view)
+    }
+
+    /// Whether a resource is retained at the actual host index, including
+    /// transient slots. A false value can also mean an intentional null view.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn has_kept_resource(&self, index: u32) -> Option<bool> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).map(Option::is_some)
     }
 
     /// The view host slot `index` was made from, in a few words, with the

@@ -73,9 +73,9 @@ pub(crate) struct State {
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: Option<[usize; 2]>,
-    /// Tables made afresh in this list: (table, what it holds) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u64), u32>,
+    /// Tables made afresh in this list: (heap, table, exact records) → first
+    /// dynamic slot. Keep the heap identity and the complete record sequence.
+    fresh_tables: std::collections::HashMap<(usize, u64, Vec<[u32; 3]>), u32>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -231,6 +231,20 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// A table entry cannot wrap around the address space or cross a heap.
+fn table_address(base: u64, offset_dwords: u32) -> Option<u64> {
+    base.checked_add(u64::from(offset_dwords) * 4)
+}
+
+/// A compute trace is opt-in and reports what was really sent to D3D12,
+/// not the guest root values that may have been remapped.
+#[cfg(feature = "diagnostics")]
+fn trace_binding(hash: &str) -> bool {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    crate::host::traced_shaders().iter().any(|h| h.eq_ignore_ascii_case(hash))
+        && LOGGED.fetch_add(1, Ordering::Relaxed) < 128
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -664,7 +678,14 @@ impl State {
             list.keep(&p.root);
         }
         #[cfg(feature = "diagnostics")]
-        crate::capture::binding(&p.name);
+        let _capture_binding = {
+            struct ResetCapture;
+            impl Drop for ResetCapture {
+                fn drop(&mut self) { crate::capture::binding(""); }
+            }
+            crate::capture::binding(&p.name);
+            ResetCapture
+        };
         // The bound view heap's mark table and the bitmap shaders mark
         // their writes through views in (`crate::shadow::copy_back_marks`).
         let marks = if let Some((table_param, bitmap_param)) = p.marks {
@@ -712,6 +733,8 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            #[cfg(feature = "diagnostics")]
+            let trace = compute && trace_binding(&stage.shader.hash);
             self.table_failed = false;
             // The view addresses exist before the stage's tables are made:
             // a table made afresh enters its views' addresses there.
@@ -721,6 +744,28 @@ impl State {
                     .and_then(|h| h.view_addresses());
             }
             let made = self.tables(list, &t.used, compute);
+            #[cfg(feature = "diagnostics")]
+            if trace {
+                tracing::info!(hash = %stage.shader.hash, frame = crate::queue::presented() + 1,
+                    failed = self.table_failed, "v5 table preparation");
+                if !self.table_failed {
+                    for u in t.used.iter().filter(|u| u.root == RootType::Table) {
+                        let Some(&Root::Table(base)) = self.roots_ref(compute).get(usize::from(u.slot)) else { continue };
+                        let Some(heap) = self.heap_of(base) else { continue };
+                        let Some(handle) = table_address(base, u.table_offset_dwords) else { continue };
+                        let Some(guest_index) = heap.index(handle) else { continue };
+                        let index = made.iter().find(|m| m.0 == u.slot)
+                            .map_or(guest_index, |m| m.1 / 32 + u.table_offset_dwords / 8);
+                        let kept_resource = if heap.samplers() { None } else {
+                            heap.host().and_then(|h| h.has_kept_resource(index))
+                        };
+                        tracing::info!(hash = %stage.shader.hash, slot = u.slot,
+                            kind = ?u.kind, offset_dwords = u.table_offset_dwords,
+                            guest_index, host_index = index, ?kept_resource,
+                            "v5 actual table entry");
+                    }
+                }
+            }
             // A depth copy of ours made readable a texture the tables hold
             // (`crate::twin`), with a compute pipeline: this one's again
             // (root arguments are set below).
@@ -745,10 +790,10 @@ impl State {
                 if n.is_power_of_two() {
                     tracing::warn!(
                         dropped = n,
-                        "a draw or dispatch dropped: no dynamic slots for its tables"
+                        "a draw or dispatch dropped: invalid or unavailable descriptor table"
                     );
                 }
-                not_run("no dynamic slots for its tables");
+                not_run("invalid or unavailable descriptor table");
                 return false;
             }
             // Root views a shader reads as title memory: the copies holding
@@ -800,6 +845,12 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                #[cfg(feature = "diagnostics")]
+                if trace {
+                    tracing::info!(hash = %stage.shader.hash, frame = crate::queue::presented() + 1,
+                        param, ?values, remapped_tables = ?made, title_heaps = ?self.heaps,
+                        host_heaps = ?self.host_heaps, "v5 actual root constants");
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -838,11 +889,25 @@ impl State {
                     let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
-                        continue;
+                        not_run("required root view not set");
+                        return false;
                     };
                     let Some(gpu) = root_view(list, *address, kind == 1, kind == 2) else {
-                        continue;
+                        not_run("required root view has no host buffer");
+                        return false;
                     };
+                    // An absent view must not leave the previous dispatch's
+                    // root address active. A raw root view also needs alignment.
+                    let alignment = if kind == 0 { 256 } else { 4 };
+                    if gpu == 0 || gpu % alignment != 0 {
+                        not_run("invalid host root view address");
+                        return false;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if trace {
+                        tracing::info!(hash = %stage.shader.hash, slot, param, kind,
+                            guest = *address, gpu, "v5 actual root view");
+                    }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, kind) {
@@ -909,8 +974,6 @@ impl State {
                 }
             }
         }
-        #[cfg(feature = "diagnostics")]
-        crate::capture::binding("");
         true
     }
 
@@ -1006,7 +1069,16 @@ impl State {
     /// root signature. Do not cache a partial or failed binding.
     fn bind_heaps(&mut self, list: &HostList) -> bool {
         let want = Self::wanted(self.heaps);
-        if self.host_heaps == Some(want) {
+        // An optional A/B diagnostic for stale state in host libraries.
+        // Default keeps the V4 caching behaviour, since rebinding is costly.
+        #[cfg(feature = "diagnostics")]
+        let force = {
+            static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *FORCE.get_or_init(|| crate::switch::on("VICTORY_REBIND_HEAPS"))
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let force = false;
+        if !force && self.host_heaps == Some(want) {
             return true;
         }
         let view = if want[0] == MEMORY_HEAP {
@@ -1236,8 +1308,8 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
+        let Some(handle) = table_address(*table, u.table_offset_dwords) else { return };
+        let Some(heap) = self.heap_of(*table) else {
             return;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
@@ -1264,20 +1336,27 @@ impl State {
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
         for u in used.iter().filter(tables) {
-            if fresh.contains(&u.slot) {
-                continue;
-            }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                continue;
+                self.table_failed = true;
+                return Vec::new();
             };
-            let end = table + u64::from(u.table_offset_dwords) * 4;
             let Some(heap) = self.heap_of(table) else {
-                continue;
+                self.table_failed = true;
+                return Vec::new();
             };
-            let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
-                continue;
+            let Some(end) = table_address(table, u.table_offset_dwords) else {
+                self.table_failed = true;
+                return Vec::new();
             };
-            if index >= host.count() {
+            let (Some(host), Some(index), Some(base)) = (heap.host(), heap.index(end), heap.index(table)) else {
+                self.table_failed = true;
+                return Vec::new();
+            };
+            if !heap.record_fits(table) || !heap.record_fits(end) {
+                self.table_failed = true;
+                return Vec::new();
+            }
+            if index >= host.count() || base >= host.count() {
                 fresh.push(u.slot);
             }
         }
@@ -1309,21 +1388,36 @@ impl State {
                 .map(|u| u.table_offset_dwords / 8 + 1)
                 .max()
                 .unwrap_or(1);
-            // The table and what its entries hold (record words).
-            let key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
-                }
-                (table, h.finish())
-            };
+            // Dynamic resource tables use 32-byte slots. Reject unsupported
+            // packed/sampler layouts rather than copying the wrong records.
+            if heap.samplers() || (table - heap.start) % 32 != 0
+                || entries.iter().any(|u| u.table_offset_dwords % 8 != 0)
+                || n > host.dynamic_capacity()
+            {
+                self.table_failed = true;
+                continue;
+            }
+            // Validate the entire source range and read its records through
+            // the kernel: a stale or inaccessible address must not fault the CPU.
+            let mut records = Vec::with_capacity(n as usize);
+            for k in 0..n {
+                let Some(at) = table.checked_add(u64::from(k) * 32) else { break };
+                if !heap.record_fits(at) { break; }
+                let mut bytes = [0u8; 12];
+                if !crate::host::read_into(at as *const u8, &mut bytes) { break; }
+                records.push(std::array::from_fn(|i| {
+                    u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+                }));
+            }
+            if records.len() != n as usize {
+                self.table_failed = true;
+                continue;
+            }
+            let key = (std::ptr::from_ref(heap) as usize, table, records);
             if let Some(&first) = self.fresh_tables.get(&key) {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
+                    let k = (u.table_offset_dwords / 8) as usize;
+                    if let Some(view) = crate::descriptor::view_record(key.2[k]) {
                         readable(list, u, &view, true);
                     }
                 }
@@ -1339,7 +1433,6 @@ impl State {
                 self.table_failed = true;
                 continue;
             };
-            self.fresh_tables.insert(key, first);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The whole range: a shader may index past the entries its
@@ -1347,7 +1440,7 @@ impl State {
             for k in 0..n {
                 let index = first + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                match crate::descriptor::view_record(key.2[k as usize]) {
                     Some(view) => {
                         host.make_at(index, &view);
                         if let Some(u) = used {
@@ -1362,6 +1455,7 @@ impl State {
                     }
                 }
             }
+            self.fresh_tables.insert(key, first);
             made.push((slot, first * 32));
         }
         made
@@ -1522,8 +1616,9 @@ impl State {
             for u in &t.used {
                 let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
                     (RootType::Table, Some(Root::Table(table))) => {
-                        let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        let view = crate::descriptor::view(handle);
+                        let handle = table_address(*table, u.table_offset_dwords);
+                        let view = handle.filter(|&h| self.heap_of(*table).is_some_and(|heap| heap.record_fits(h)))
+                            .and_then(crate::descriptor::view);
                         let mut text = describe(view.as_ref());
                         // The title's view words, and whether the host slot
                         // the shader reads was made from a view.
@@ -1533,7 +1628,7 @@ impl State {
                         let slot = (self.heaps[0] != 0)
                             .then(|| crate::descriptor::heap(self.heaps[0] as This))
                             .and_then(|h| {
-                                let i = handle.checked_sub(h.start)? / 32;
+                                let i = handle?.checked_sub(h.start)? / 32;
                                 h.host()?.describe_slot(u32::try_from(i).ok()?)
                             });
                         let current: String = view.as_ref().map(|v| format!("{v:?}")).unwrap_or_default().chars().take(120).collect();
@@ -2056,6 +2151,11 @@ mod tests {
         assert_ne!(state.host_heaps, Some(want));
         assert_eq!(state.host_roots, [0; 2]);
         assert_eq!(state.host_pipeline, 0);
+    }
+    #[test]
+    fn v5_table_address_does_not_wrap() {
+        assert_eq!(table_address(100, 8), Some(132));
+        assert_eq!(table_address(u64::MAX - 3, 1), None);
     }
     use crate::object::{HRESULT, S_OK};
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;

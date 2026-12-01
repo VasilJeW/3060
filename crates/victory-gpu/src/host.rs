@@ -239,7 +239,7 @@ fn create() -> windows::core::Result<Host> {
         let wave_caps_ok = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
             (&raw mut wave_caps).cast(), size_of_val(&wave_caps) as u32).is_ok();
         tracing::info!(
-            build = "3060Ti-v4",
+            build = "3060Ti-v5",
             physical_view_limit = victory_shader::emit::HEAP_VIEWS,
             title_view_limit = victory_shader::emit::TITLE_VIEW_LIMIT,
             wave_caps_ok,
@@ -1795,6 +1795,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.rebind.store(false, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();

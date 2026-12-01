@@ -106,6 +106,11 @@ impl Heap {
             .as_ref()
     }
 
+    /// A complete 12-byte descriptor record lies within the guest heap.
+    pub(crate) fn record_fits(&self, handle: u64) -> bool {
+        increment(self.desc.kind).is_some_and(|step| record_fits(self.start, self.desc.count, step, handle))
+    }
+
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -113,6 +118,22 @@ impl Heap {
         let index = at / step;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+}
+
+fn record_fits(start: u64, count: u32, step: u32, handle: u64) -> bool {
+    let Some(offset) = handle.checked_sub(start) else { return false };
+    offset.checked_add(12).is_some_and(|end| end <= u64::from(count) * u64::from(step))
+}
+
+#[cfg(test)]
+#[test]
+fn v5_descriptor_record_stays_inside_heap() {
+    assert!(record_fits(1000, 2, 32, 1032));
+    assert!(!record_fits(1000, 2, 32, 1060));
+    assert!(!record_fits(1000, 2, 32, 999));
+    assert!(!record_fits(0, 1, 32, u64::MAX));
+    assert!(record_fits(1000, 2, 16, 1016));
+    assert!(!record_fits(1000, 2, 16, 1024));
 }
 
 const VIEWS_KIND: u32 = 0;
@@ -560,7 +581,12 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    view_record(record)
+}
+
+/// Resolve a captured record, without rereading the descriptor address.
+pub(crate) fn view_record([tag, i, generation]: [u32; 3]) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (view, current) = views.list.get(i as usize)?;
     (tag == VIEW_TAG && *current == generation).then(|| view.clone())
