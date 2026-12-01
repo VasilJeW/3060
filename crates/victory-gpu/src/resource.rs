@@ -1313,6 +1313,17 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         value[0] = pc_format(value[0]);
         value
     });
+    let clear_value = clear_value.filter(|v| {
+        // Optimized clear is optional. Do not pass an unsupported RTV format
+        // to resource creation (debug id 817). Do not alter the actual clear
+        // commands, format, or render-target permission.
+        if d.flags & 1 != 0 && !render_target_supported(v[0]) {
+            tracing::debug!(format = v[0], "unsupported optimized RTV clear format omitted");
+            false
+        } else {
+            true
+        }
+    });
     let clear_value = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -1399,6 +1410,10 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         // The legacy creation API cannot use a castable format list. In
         // particular RGB9E5 + UAV is invalid even if R32_UINT was a valid
         // castable format. Do not issue a known-invalid legacy call.
+        if d.flags & 1 != 0 && !legacy_render_target_possible(d.format) {
+            tracing::warn!(format = d.format, "no legal legacy render target; castable creation required");
+            return None;
+        }
         if d.flags & UNORDERED != 0 && !legacy_uav_possible(d.format) {
             tracing::warn!(format = d.format, "no legal legacy UAV texture; castable creation required");
             return None;
@@ -1457,6 +1472,36 @@ pub(crate) fn host_allocation_info(
         unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&formats_ptr), None) }
     };
     (info.SizeInBytes != u64::MAX && info.SizeInBytes != 0 && info.Alignment.is_power_of_two()).then_some(info)
+}
+
+/// Typed render-target support is a device property, not an assumption
+/// based on DXGI enumeration values.
+#[cfg(windows)]
+fn render_target_supported(format: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    static KNOWN: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        return ok;
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(format as i32), ..Default::default() };
+    let ok = crate::host::host().is_some_and(|h| {
+        unsafe { h.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32) }.is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0
+    });
+    known.push((format, ok));
+    ok
+}
+
+#[cfg(windows)]
+fn legacy_render_target_possible(format: u32) -> bool {
+    let typeless = family(format) == format && family(format.saturating_add(1)) == format && format < 115;
+    if typeless {
+        (format + 1..=115).take_while(|&f| family(f) == format).any(render_target_supported)
+    } else {
+        render_target_supported(format)
+    }
 }
 
 /// A legacy texture with UAV permission needs a UAV-capable typed format,

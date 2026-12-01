@@ -113,6 +113,29 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     }
 }
 
+// A group with at most 32 threads fits in one host wave. For a program
+// that does not observe lane order or emit wave operations, WaveSize(64)
+// only enforces single-wave LDS ordering; WaveSize(32) does that too.
+// This does not emulate cross-wave operations or Wave64 groups of 64+ lanes.
+fn portable_small_group_wave(size: Option<u32>, threads: [u32; 3], console_lanes: bool, wave_ops: bool) -> Option<u32> {
+    let count = threads.into_iter().try_fold(1u32, u32::checked_mul);
+    if size == Some(64) && count.is_some_and(|n| (1..=32).contains(&n)) && !console_lanes && !wave_ops {
+        Some(32)
+    } else {
+        size
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn portable_wave_only_for_small_lane_independent_groups() {
+    assert_eq!(portable_small_group_wave(Some(64), [8, 4, 1], false, false), Some(32));
+    assert_eq!(portable_small_group_wave(Some(64), [8, 8, 1], false, false), Some(64));
+    assert_eq!(portable_small_group_wave(Some(64), [8, 4, 1], true, false), Some(64));
+    assert_eq!(portable_small_group_wave(Some(64), [8, 4, 1], false, true), Some(64));
+    assert_eq!(portable_small_group_wave(None, [8, 4, 1], false, false), None);
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
@@ -1389,6 +1412,12 @@ impl<'a> Lower<'a> {
         let memory_writes = self.s.memory_dirty.is_some();
         let view_addresses = self.s.view_addresses.is_some();
         let cmp_samplers = self.s.cmp_samplers;
+        if let Some(threads) = self.s.threads {
+            self.s.wave_size = portable_small_group_wave(
+                self.s.wave_size, threads, self.console_lanes,
+                self.s.flags & flags::WAVE_OPS != 0,
+            );
+        }
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,
@@ -5602,7 +5631,26 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(offset.wrapping_add(4 * u32::from(first)));
         let addr = self.s.m.bin(entry, Bin::Add, base, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        self.s.m.bin(entry, Bin::LShr, addr, shift)
+        let index = self.s.m.bin(entry, Bin::LShr, addr, shift);
+        let root = self.x.native.layout[param].root;
+        self.bounded_heap_index(entry, index, root, sampler)
+    }
+
+    /// Map unsupported direct guest slots to the reserved empty slot, not
+    /// the transient allocator's live slots. Tables already use host indices.
+    /// A generic null texture is not a substitute for a real descriptor;
+    /// this is containment of overflow, not full descriptor virtualization.
+    fn bounded_heap_index(&mut self, block: usize, index: V, root: RootType, sampler: bool) -> V {
+        let physical = if sampler { super::HEAP_SAMPLERS } else { super::HEAP_VIEWS };
+        let limit = if !sampler && root == RootType::ResourceHeap {
+            super::TITLE_VIEW_LIMIT
+        } else {
+            physical
+        };
+        let limit = self.s.m.i32(limit);
+        let invalid = self.s.m.cmp(block, pred::IUGE, index, limit);
+        let empty = self.s.m.i32(physical - 1);
+        self.s.m.select(block, invalid, empty, index)
     }
 
     /// The heap index of a descriptor every lane shares, computed in the
@@ -5742,7 +5790,9 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        let root = self.x.native.layout[a.param].root;
+        Ok(self.bounded_heap_index(c, index, root, sampler))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -5782,7 +5832,9 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        let root = self.x.native.layout[a.param].root;
+        Ok(self.bounded_heap_index(c, index, root, sampler))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

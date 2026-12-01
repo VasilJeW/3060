@@ -30,7 +30,13 @@ pub const MEMORY_SPACE: u32 = 2;
 /// Heap indices are clamped below these (views, samplers): the host's heaps
 /// are at least this large, the slots past their own null (`emit`, "Heap
 /// indices").
-pub const HEAP_VIEWS: u32 = 1 << 21;
+// RTX 3060 Ti branch: the physical shader-visible heap limit reported by
+// the D3D12 debug layer is one million. Keep the CPU allocator and every
+// emitted index/metadata buffer on the same limit, including null slots.
+pub const HEAP_VIEWS: u32 = 1_000_000;
+/// Reserve three null slots, 4096 persistent view-pair slots and 65536
+/// transient slots in the largest title heap. Not a full virtual heap.
+pub const TITLE_VIEW_LIMIT: u32 = HEAP_VIEWS - 3 - 4096 - 65536;
 pub const HEAP_SAMPLERS: u32 = 2048;
 /// The heap index of the host's null raw buffer view (the null raw
 /// unordered access view at the index below), read instead of a slot that
@@ -543,8 +549,15 @@ impl Shader {
         // An index past the host's heap faults the device (a console shader
         // reads whatever memory follows its heap): the last slot instead.
         let last = self.m.i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
-        let over = self.m.cmp(block, pred::IUGT, index, last);
-        let index = self.m.select(block, over, last, index);
+        // The last resource slot is reserved as a generic empty sentinel.
+        // Buffer handles must use their own reserved empty slots instead.
+        let over = self.m.cmp(block, if sampler { pred::IUGT } else { pred::IUGE }, index, last);
+        let invalid = if !sampler && (10..=12).contains(&(props.0 & 0xFF)) {
+            self.m.i32(NULL_BUFFER_VIEW - u32::from(props.0 & 0x1000 != 0))
+        } else {
+            last
+        };
+        let index = self.m.select(block, over, invalid, index);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,

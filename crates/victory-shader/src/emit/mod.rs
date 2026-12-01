@@ -83,11 +83,13 @@
 //!   vertex shader's outputs completes each rectangle with its fourth
 //!   corner opposite the right angle ([`right_angle`]), as the console's
 //!   hardware does.
-//! * **Heap indices** (added 2026-11-24) are clamped to [`HEAP_VIEWS`] − 1
-//!   (samplers [`HEAP_SAMPLERS`] − 1): the host's heaps have at least that
-//!   many slots, those past its own null, so an index past the heap (data
-//!   still wrong; the console would read whatever memory follows its heap)
-//!   reads nothing instead of faulting the device.
+//! * **Heap indices** (RTX branch): the view heap is capped at
+//!   [`HEAP_VIEWS`] (1,000,000 physical slots), with [`TITLE_VIEW_LIMIT`]
+//!   direct title slots and room for transient views, pairs and nulls.
+//!   Direct title indices beyond that limit are sent to a reserved empty
+//!   slot, while table indices may address transient slots. This is a
+//!   bounded fallback: missing resources and view-type mismatches are not
+//!   repaired, and full descriptor virtualization is still required.
 //! * **Buffer views at computed heap indices** (added 2026-11-24): a
 //!   buffer read through a descriptor the shader takes from the resource
 //!   heap itself first looks up the view-stride table (root SRV
@@ -236,7 +238,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use shader::{
-    HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    HEAP_SAMPLERS, HEAP_VIEWS, TITLE_VIEW_LIMIT, MEMORY_SPACE, NULL_BUFFER_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE,
     USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS,
     VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
 };

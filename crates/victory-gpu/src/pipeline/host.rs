@@ -585,7 +585,11 @@ impl HostPipeline {
                 }
                 (first, first + 1)
             });
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let indexing = stages.iter().fold(D3D12_ROOT_SIGNATURE_FLAG_NONE, |flags, (s, _)| {
+            let features = s.translated().and_then(|t| shader_features(&t.host.dxil));
+            flags | indexing_flags(features)
+        });
+        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), indexing) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
@@ -878,11 +882,40 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+fn shader_features(dxil: &[u8]) -> Option<u32> {
+    let c = victory_shader::Container::parse(dxil).ok()?;
+    let bytes = c.part(victory_shader::FourCC::SFI0)?.data.get(..4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn indexing_flags(features: Option<u32>) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    // Unknown metadata keeps both flags, rather than incorrectly removing one.
+    let features = features.unwrap_or(0x600_0000);
+    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    if features & 0x200_0000 != 0 {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    }
+    if features & 0x400_0000 != 0 {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    }
+    flags
+}
+
+#[cfg(test)]
+#[test]
+fn direct_heap_flags_follow_shader_features() {
+    assert_eq!(indexing_flags(Some(0)), D3D12_ROOT_SIGNATURE_FLAG_NONE);
+    assert_eq!(indexing_flags(Some(0x200_0000)), D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED);
+    assert_eq!(indexing_flags(Some(0x400_0000)), D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+    assert_eq!(indexing_flags(None), indexing_flags(Some(0x600_0000)));
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    indexing: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
@@ -897,9 +930,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: input | indexing,
             },
         },
     };

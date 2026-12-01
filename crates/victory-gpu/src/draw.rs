@@ -994,8 +994,8 @@ impl State {
     /// binds none of — D3D12 requires a heap of both kinds to be bound before
     /// such a signature (the debug layer's id 1419), and breaking that rule
     /// removes the device on NVIDIA. Compute lists that only read views are
-    /// the case: they bind no sampler heap, and every signature we make says
-    /// its sampler heap is indexed directly.
+    /// the case: they bind no sampler heap, but some shaders index it
+    /// directly. V4 also limits the root signature flags to actual uses.
     fn wanted(title: [usize; 2]) -> [usize; 2] {
         let sampler = if title[1] != 0 { title[1] } else { SAMPLERS_OURS };
         let views = if title[0] != 0 { title[0] } else { MEMORY_HEAP };

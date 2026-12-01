@@ -235,8 +235,16 @@ fn create() -> windows::core::Result<Host> {
             })?;
         let cpu_view_size =
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        let mut wave_caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let wave_caps_ok = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut wave_caps).cast(), size_of_val(&wave_caps) as u32).is_ok();
         tracing::info!(
-            build = "3060Ti-v3",
+            build = "3060Ti-v4",
+            physical_view_limit = victory_shader::emit::HEAP_VIEWS,
+            title_view_limit = victory_shader::emit::TITLE_VIEW_LIMIT,
+            wave_caps_ok,
+            wave_min = wave_caps.WaveLaneCountMin,
+            wave_max = wave_caps.WaveLaneCountMax,
             debug_queue = messages.is_some(),
             dred_requested = dred_on(),
             allocation_info3 = device.cast::<ID3D12Device12>().is_ok(),

@@ -84,9 +84,9 @@ pub(crate) fn near_heaps(va: u64) -> String {
     text
 }
 
-/// The host's limit for shader-visible view heaps on resource binding
-/// tiers 1 and 2; tier 3 hardware may take more.
-const PORTABLE_VIEWS: u32 = 1_000_000;
+/// This RTX branch uses the same fixed bound in shader code and CPU heaps.
+const PORTABLE_VIEWS: u32 = victory_shader::emit::HEAP_VIEWS;
+const PAIR_RESERVE: u32 = 4096;
 
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
@@ -98,6 +98,23 @@ const DYNAMIC: u32 = 1 << 18;
 /// The dynamic slots of a heap whose host would not take [`DYNAMIC`] more
 /// (a capped heap, NVIDIA): the title's slots keep their room first.
 const MIN_DYNAMIC: u32 = 1 << 16;
+
+fn portable_layout(requested: u32) -> (u32, u32) {
+    let room = PORTABLE_VIEWS - 3 - PAIR_RESERVE;
+    let extra = if requested <= room - DYNAMIC { DYNAMIC } else { MIN_DYNAMIC };
+    (requested.min(room - extra), extra)
+}
+
+#[cfg(test)]
+#[test]
+fn portable_heap_reserves_dynamic_pairs_and_null_views() {
+    let (count, dynamic) = portable_layout(1_245_184);
+    assert_eq!(count, victory_shader::emit::TITLE_VIEW_LIMIT);
+    assert_eq!(dynamic, MIN_DYNAMIC);
+    assert_eq!(count + dynamic + PAIR_RESERVE, PORTABLE_VIEWS - 3);
+    assert_eq!(portable_layout(4), (4, DYNAMIC));
+    assert_eq!(portable_layout(u32::MAX), (count, dynamic));
+}
 
 /// Report unmapped title slots without writing one log line per descriptor.
 /// The counters represent attempted slot synchronizations, not unique slots.
@@ -138,55 +155,38 @@ impl HostHeap {
                     })
             }
         };
-        // Every slot a shader can index (title slots, also past a capped
-        // heap, and dynamic ones): shaders read the table as a root view,
-        // which has no bounds, at indices clamped below `HEAP_VIEWS`.
-        let strides = (!sampler)
-            .then(|| host.upload_buffer(u64::from(count.max(victory_shader::emit::HEAP_VIEWS)) * 4))
-            .flatten()
-            .map(|(buffer, data)| (buffer, data as usize));
-        let marks = (!sampler)
-            .then(|| {
-                let bytes = u64::from(count.max(victory_shader::emit::HEAP_VIEWS)) * 8;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                crate::host::name(&buffer, || "view marks".into());
-                // Every slot unmarked (all ones) until a view is made there.
-                // SAFETY: our mapped buffer of `bytes` bytes.
-                unsafe { std::ptr::write_bytes(data, 0xFF, bytes as usize) };
-                Some((buffer, data as usize))
-            })
-            .flatten();
-        // The larger dynamic range only where the host takes it on top of
-        // every title slot; else the smaller one, and the cap after that.
-        // Translated shaders clamp their indices below `HEAP_VIEWS` or
-        // `HEAP_SAMPLERS`: slots up to there exist and stay null.
-        let (views, samplers) = (victory_shader::emit::HEAP_VIEWS, victory_shader::emit::HEAP_SAMPLERS);
-        let (heap, count, extra) = if sampler {
-            match make(count.max(samplers)) {
-                Ok(heap) => (heap, count, 0),
-                Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
-                    return None;
-                }
-            }
-        } else if let Ok(heap) = make((count + DYNAMIC).max(views)) {
-            (heap, count, DYNAMIC)
+        // A root SRV has no descriptor bounds. Allocate and initialize a
+        // metadata entry for every index that emitted code can reach.
+        let (strides, marks) = if sampler {
+            (None, None)
         } else {
-            // shortcut: a host that caps its heaps below `HEAP_VIEWS` (NVIDIA)
-            // faults on an index past them, as before the clamp.
-            match make(count + MIN_DYNAMIC) {
-                Ok(heap) => (heap, count, MIN_DYNAMIC),
-                Err(e) if count + MIN_DYNAMIC > PORTABLE_VIEWS => {
-                    // shortcut: descriptors past the host's limit are left
-                    // out; a title that reaches them needs remapping.
-                    tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
-                    (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - MIN_DYNAMIC, MIN_DYNAMIC)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
-                    return None;
-                }
+            let stride_bytes = u64::from(PORTABLE_VIEWS) * 4;
+            let mark_bytes = u64::from(PORTABLE_VIEWS) * 8;
+            let (stride_buffer, stride_data) = host.upload_buffer(stride_bytes)?;
+            let (mark_buffer, mark_data) = host.upload_buffer(mark_bytes)?;
+            crate::host::name(&mark_buffer, || "view marks".into());
+            // SAFETY: mapped buffers of the lengths passed to upload_buffer.
+            unsafe {
+                std::ptr::write_bytes(stride_data, 0, stride_bytes as usize);
+                std::ptr::write_bytes(mark_data, 0xFF, mark_bytes as usize);
             }
+            (Some((stride_buffer, stride_data as usize)), Some((mark_buffer, mark_data as usize)))
+        };
+        let (heap, count, extra) = if sampler {
+            // D3D12's visible sampler limit is 2048. Reject a larger heap.
+            let samplers = victory_shader::emit::HEAP_SAMPLERS;
+            if count > samplers {
+                tracing::warn!(count, "title sampler heap exceeds physical limit");
+                return None;
+            }
+            (make(samplers).ok()?, count, 0)
+        } else {
+            let (mapped, extra) = portable_layout(count);
+            if mapped != count {
+                tracing::warn!(requested = count, mapped, dynamic = extra,
+                    physical = PORTABLE_VIEWS, "portable view heap: excess direct title slots are not mapped");
+            }
+            (make(PORTABLE_VIEWS).map_err(|e| tracing::warn!(error = %e, "no portable host descriptor heap")).ok()?, mapped, extra)
         };
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
@@ -217,27 +217,25 @@ impl HostHeap {
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             next: Mutex::new((0, vec![false; extra as usize])),
             pairs: Mutex::new((count + extra, Vec::new())),
-            pairs_end: match victory_shader::emit::NULL_BUFFER_VIEW {
-                null if !sampler && null > count + extra && null < total => null - 1,
-                _ => total,
-            },
+            pairs_end: if sampler { total } else { victory_shader::emit::NULL_BUFFER_VIEW - 1 },
             strides,
             marks,
             addresses: std::sync::OnceLock::new(),
             viewed: Default::default(),
         };
-        if !sampler {
-            crate::bindless::register(&h.viewed);
-        }
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
         // null instead.
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, total) {
-            tracing::warn!(error = %e, "host descriptor heap not made null");
+            tracing::warn!(error = %e, "host descriptor heap not made null; heap refused");
+            return None;
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if !sampler {
+            crate::bindless::register(&h.viewed);
+        }
         // What shaders read instead of a slot without a buffer view where
         // they take one at a computed index (`victory_shader::emit`, "Buffer
         // views at computed heap indices"): a null raw SRV, and UAV below it.
@@ -254,14 +252,14 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = total.min(1 << 16);
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -274,14 +272,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -598,10 +596,12 @@ impl HostHeap {
                 let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
                 write_address(data, i, view.as_ref());
             }
-            // Dynamic slots are entered as they are made ([`Self::make_at`],
-            // [`Self::make_null`], raw views).
-            for i in self.count..self.address_slots() {
-                write_address(data, i as usize, None);
+            // Zero all other physical slots, including the reserved nulls.
+            // Dynamic slots are entered as they are made.
+            // SAFETY: the upload buffer spans address_slots()*16 bytes.
+            unsafe {
+                std::ptr::write_bytes((data as *mut u8).add(self.count as usize * 16),
+                    0, (self.address_slots() - self.count) as usize * 16);
             }
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -610,10 +610,10 @@ impl HostHeap {
         made.as_ref().map(|m| m.2)
     }
 
-    /// The slots the view addresses have an entry for: the title's and the
-    /// dynamic ones.
+    /// Shaders can read metadata at any physical view-heap index, including
+    /// the null sentinel, through a root SRV with no hardware bounds.
     fn address_slots(&self) -> u32 {
-        self.count + self.dynamic
+        if self.sampler { self.count } else { PORTABLE_VIEWS }
     }
 
     /// Slot `index` now holds `view` (or no view): its view address.
@@ -2204,27 +2204,15 @@ mod tests {
         heap.raw_pair_at(first, None, 0);
         assert_eq!(heap.address_at(first), Some(0), "a view pair");
         assert_eq!(heap.address_at(first + 1), Some(0), "a view pair");
-        // Slots past the dynamic ones (host copies' view pairs) have no
-        // entry, and nothing is written past the last: a mark there (the
-        // buffer's allocation reaches past it) stays.
-        assert_eq!(heap.address_at(end), None);
+        // Metadata now covers every physical slot, including reserved nulls.
+        assert_eq!(heap.address_at(end), Some(0));
+        assert_eq!(heap.address_at(PORTABLE_VIEWS - 1), Some(0));
+        assert_eq!(heap.address_at(PORTABLE_VIEWS), None);
         let host = host().unwrap();
-        let (buffer, data, _) = heap.addresses.get().unwrap().as_ref().unwrap();
-        // SAFETY: plain queries of a live buffer.
-        let (desc, size) = unsafe {
-            let desc = buffer.GetDesc();
-            let info = host.device.GetResourceAllocationInfo(0, &[desc]);
-            (desc, info.SizeInBytes)
-        };
-        assert_eq!(desc.Width, 16 * u64::from(end));
-        assert!(size >= desc.Width + 8, "room for the mark");
-        let past = (data + 16 * end as usize) as *mut u64;
-        let mark = 0x5a5a_5a5a_5a5a_5a5a;
-        // SAFETY: mapped memory of the buffer's allocation (checked).
-        unsafe { past.write_unaligned(mark) };
-        heap.note_address(end, Some(&view));
-        // SAFETY: as above.
-        assert_eq!(unsafe { past.read_unaligned() }, mark);
+        let (buffer, _, _) = heap.addresses.get().unwrap().as_ref().unwrap();
+        assert_eq!(unsafe { buffer.GetDesc() }.Width, 16 * u64::from(PORTABLE_VIEWS));
+        heap.note_address(PORTABLE_VIEWS, Some(&view));
+        assert_eq!(heap.address_at(PORTABLE_VIEWS - 1), Some(0));
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
