@@ -99,6 +99,25 @@ const DYNAMIC: u32 = 1 << 18;
 /// (a capped heap, NVIDIA): the title's slots keep their room first.
 const MIN_DYNAMIC: u32 = 1 << 16;
 
+/// Report unmapped title slots without writing one log line per descriptor.
+/// The counters represent attempted slot synchronizations, not unique slots.
+/// This does not remap descriptors or make an out-of-range shader safe.
+fn note_unmapped_slots(first: u32, last: u32, count: u32, for_draw: bool) {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static SLOTS: AtomicU64 = AtomicU64::new(0);
+    static HIGHEST: AtomicU32 = AtomicU32::new(0);
+    let total = SLOTS.fetch_add(u64::from(last - first) + 1, Ordering::Relaxed)
+        + u64::from(last - first) + 1;
+    HIGHEST.fetch_max(last, Ordering::Relaxed);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if calls.is_power_of_two() {
+        tracing::warn!(first, last, count, for_draw, calls, total,
+            highest = HIGHEST.load(Ordering::Relaxed),
+            "title slots past the host heap (unmapped; no remapping)");
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -693,6 +712,13 @@ impl HostHeap {
     /// would, with one lock of each kind for them all instead of two per slot
     /// (a world frame looks at ~700,000 slots, run perf3: ~75 ms).
     pub(crate) fn sync_slots(&self, first: u32, last: u32, start: u64, step: u64) {
+        if last > self.count && last > first {
+            note_unmapped_slots(first.max(self.count), last - 1, self.count, false);
+        }
+        let last = last.min(self.count);
+        if first >= last {
+            return;
+        }
         let at = |i: u32| start + u64::from(i) * step;
         // SAFETY: records in title heap memory the caller found mapped.
         let records: Vec<[u32; 3]> =
@@ -721,17 +747,7 @@ impl HostHeap {
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
-                tracing::warn!(
-                    index,
-                    count = self.count,
-                    for_draw,
-                    "title slot past the host heap"
-                );
-            }
+            note_unmapped_slots(index, index, self.count, for_draw);
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
